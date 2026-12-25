@@ -160,10 +160,10 @@
         <div class="ocr-area">
           <input type="file" id="input-screenshot" accept="image/*" multiple style="display:none">
           <div class="ocr-controls">
-            <label class="sr-only" for="ocr-language">识别语言</label>
-            <select id="ocr-language" aria-label="截图识别语言">
-              <option value="chi_sim+eng">中英混合（推荐）</option>
-              <option value="eng">仅英文</option>
+            <label class="sr-only" for="ocr-engine">识别引擎</label>
+            <select id="ocr-engine" aria-label="截图识别引擎">
+              <option value="auto">AI 本地识别（推荐）</option>
+              <option value="browser">浏览器识别（兼容模式）</option>
             </select>
             <div class="ocr-actions">
               <button id="btn-upload-screenshot" class="btn-outline btn-sm">📷 添加截图</button>

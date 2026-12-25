@@ -195,10 +195,80 @@ def fetch_work():
         return jsonify({'ok': False, 'error': f'解析失败: {str(e)}'}), 500
 
 
+# ==================== RapidOCR ====================
+
+_ocr_engine = None
+
+
+def get_ocr_engine():
+    """懒加载 RapidOCR 单例（首次调用需加载模型，之后复用）。
+
+    text_score 默认 0.5 会丢弃低置信度的单字短行（如换行标题单独一行的"尔"），
+    这里降到 0.3 以捞回这类内容；多出的碎片行会被前端噪声规则过滤。
+    """
+    global _ocr_engine
+    if _ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _ocr_engine = RapidOCR(text_score=0.3)
+    return _ocr_engine
+
+
+@app.route('/api/ocr', methods=['POST'])
+def ocr_images():
+    """接收 base64 图片列表，返回每张图的行级识别结果（文本 + bbox）。"""
+    data = request.get_json(silent=True) or {}
+    images = data.get('images')
+    if not images or not isinstance(images, list):
+        return jsonify({'ok': False, 'error': '缺少 images 参数'}), 400
+    if len(images) > 5:
+        return jsonify({'ok': False, 'error': '一次最多识别 5 张截图'}), 400
+
+    import base64
+    import cv2
+    import numpy as np
+
+    try:
+        engine = get_ocr_engine()
+    except ImportError as e:
+        return jsonify({'ok': False, 'error': f'OCR 引擎未安装: {e}'}), 501
+
+    pages = []
+    for b64 in images:
+        try:
+            if isinstance(b64, str) and ',' in b64[:64]:
+                b64 = b64.split(',', 1)[1]
+            img_bytes = base64.b64decode(b64)
+            arr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+            if arr is None:
+                raise ValueError('图片解码失败')
+
+            result, _ = engine(arr)
+            lines = []
+            for item in (result or []):
+                box, text, score = item[0], item[1], item[2]
+                xs = [p[0] for p in box]
+                ys = [p[1] for p in box]
+                lines.append({
+                    'text': str(text),
+                    'score': round(float(score), 3),
+                    'bbox': {
+                        'x0': round(min(xs)), 'y0': round(min(ys)),
+                        'x1': round(max(xs)), 'y1': round(max(ys)),
+                    },
+                })
+            pages.append({'ok': True, 'lines': lines})
+        except Exception as e:
+            logger.warning(f'OCR 单张失败: {e}')
+            pages.append({'ok': False, 'error': str(e)})
+
+    return jsonify({'ok': True, 'pages': pages})
+
+
 @app.route('/api/health')
 def health():
     return jsonify({'ok': True, 'status': 'running'})
 
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # macOS：5000 被 AirPlay Receiver 占用，5001 常被遗留服务占用，故使用 5002。
+    app.run(debug=True, host='0.0.0.0', port=5002)

@@ -849,7 +849,7 @@ const $inputScreenshot = document.getElementById('input-screenshot');
 const $btnUploadScreenshot = document.getElementById('btn-upload-screenshot');
 const $btnStartOcr = document.getElementById('btn-start-ocr');
 const $ocrPreview = document.getElementById('ocr-preview');
-const $ocrLanguage = document.getElementById('ocr-language');
+const $ocrEngine = document.getElementById('ocr-engine');
 const $ocrProgress = document.getElementById('ocr-progress');
 const $ocrProgressBar = document.getElementById('ocr-progress-bar');
 const $ocrProgressText = document.getElementById('ocr-progress-text');
@@ -1441,67 +1441,115 @@ $btnStartOcr.addEventListener('click', async () => {
   const files = [...pendingOcrFiles];
   if (files.length === 0) return;
 
-  // 加载 Tesseract
   $btnUploadScreenshot.style.display = 'none';
   $btnStartOcr.style.display = 'none';
   $ocrProgress.style.display = '';
-  $ocrProgressText.textContent = '正在加载识别引擎...';
+  $ocrProgressText.textContent = '正在处理截图...';
   $ocrProgressBar.value = 0;
   let worker = null;
 
   try {
-    // 动态加载 Tesseract
-    if (typeof Tesseract === 'undefined') {
-      await loadTesseract();
+    // 统一预处理：限制尺寸并保留彩色（RapidOCR 自带版面处理，无需手动灰度化）
+    const prepared = [];
+    for (let i = 0; i < files.length; i++) {
+      $ocrProgressText.textContent = `正在处理第 ${i + 1}/${files.length} 张截图...`;
+      prepared.push(await prepareUploadImage(files[i]));
     }
 
-    const language = $ocrLanguage.value || 'chi_sim+eng';
-    let currentFileIndex = 0;
-    worker = await Tesseract.createWorker(language, 1, {
-      logger: (m) => {
-        if (m.status === 'recognizing text') {
-          const totalProgress = ((currentFileIndex + m.progress) / files.length) * 100;
-          $ocrProgressBar.value = Math.round(totalProgress);
-          $ocrProgressText.textContent = `正在识别第 ${currentFileIndex + 1}/${files.length} 张... ${Math.round(totalProgress)}%`;
-        }
-      },
-    });
-    await worker.setParameters({ preserve_interword_spaces: '0' });
-
+    const engineMode = $ocrEngine.value || 'auto';
     const recognizedTexts = [];
     const lockTitleCandidates = [];
-    for (currentFileIndex = 0; currentFileIndex < files.length; currentFileIndex++) {
-      $ocrProgressText.textContent = `正在增强第 ${currentFileIndex + 1}/${files.length} 张截图...`;
-      const { ocrImage, colorCanvas } = await preprocessOcrImage(files[currentFileIndex]);
-      const { data } = await worker.recognize(ocrImage, {}, { blocks: true });
-      recognizedTexts.push(data.text || '');
-      const lockTitle = extractTitleBesideBlueLock(data, colorCanvas);
-      if (lockTitle) lockTitleCandidates.push(lockTitle);
+    const pagesLines = [];                 // 每张图的行级 text+bbox（布局检测用）
+    let backendPages = null;
+
+    // 方案一：本地/云端后端 RapidOCR（中文准确率高、速度快）
+    if (engineMode !== 'browser') {
+      try {
+        $ocrProgressText.textContent = `正在通过本地 AI 识别 ${files.length} 张截图...`;
+        const dataUrls = [];
+        for (const item of prepared) dataUrls.push(await blobToDataURL(item.blob));
+        backendPages = await ocrViaBackends(dataUrls);
+        const failedPages = backendPages.filter(page => !page.ok).length;
+        if (failedPages >= backendPages.length) {
+          throw new Error(backendPages[0]?.error || '后端识别失败');
+        }
+      } catch (err) {
+        console.warn('本地 AI 识别不可用，降级浏览器识别:', err);
+        backendPages = null;
+        if (engineMode !== 'auto') throw err;
+        $ocrProgressText.textContent = '本地 AI 不可用，正在降级浏览器识别...';
+      }
     }
-    await worker.terminate();
-    worker = null;
+
+    if (backendPages) {
+      // 后端路径：按阅读顺序拼行；bbox 适配成 Tesseract 行结构以复用蓝色锁标题定位。
+      backendPages.forEach((page, index) => {
+        const lines = sortLinesReadingOrder(page.ok ? page.lines : []);
+        recognizedTexts.push(lines.map(line => line.text).join('\n'));
+        pagesLines.push(lines.map(line => ({ text: line.text, bbox: line.bbox })));
+        const lockTitle = extractTitleBesideBlueLock(
+          { blocks: [{ paragraphs: [{ lines: lines.map(line => ({ text: line.text, bbox: line.bbox })) }] }] },
+          prepared[index].canvas,
+        );
+        if (lockTitle) lockTitleCandidates.push(lockTitle);
+      });
+    } else {
+      // 方案二：Tesseract.js 浏览器兜底
+      if (typeof Tesseract === 'undefined') {
+        await loadTesseract();
+      }
+      let currentFileIndex = 0;
+      worker = await Tesseract.createWorker('chi_sim+eng', 1, {
+        logger: (m) => {
+          if (m.status === 'recognizing text') {
+            const totalProgress = ((currentFileIndex + m.progress) / prepared.length) * 100;
+            $ocrProgressBar.value = Math.round(totalProgress);
+            $ocrProgressText.textContent = `正在识别第 ${currentFileIndex + 1}/${prepared.length} 张... ${Math.round(totalProgress)}%`;
+          }
+        },
+      });
+      await worker.setParameters({ preserve_interword_spaces: '0' });
+
+      for (currentFileIndex = 0; currentFileIndex < prepared.length; currentFileIndex++) {
+        const { data } = await worker.recognize(prepared[currentFileIndex].blob, {}, { blocks: true });
+        recognizedTexts.push(data.text || '');
+        pagesLines.push(collectLinesFromTesseractData(data));
+        const lockTitle = extractTitleBesideBlueLock(data, prepared[currentFileIndex].canvas);
+        if (lockTitle) lockTitleCandidates.push(lockTitle);
+      }
+      await worker.terminate();
+      worker = null;
+    }
 
     $ocrProgressBar.value = 100;
     $ocrProgressText.textContent = '识别完成，正在提取信息...';
 
     // 明确分隔每张截图，防止上一张末尾内容串入下一张字段。
     const extracted = extractFieldsFromOCR(recognizedTexts.join('\nIMAGE_BREAK_BOUNDARY\n'));
-    if (lockTitleCandidates.length > 0) extracted.title = lockTitleCandidates[0];
+    // 布局级检测（全页最大字号+换行合并）比蓝锁定位更完整，优先采用；蓝锁仅作兜底。
+    const layoutGA = extractTitleAuthorFromLayout(pagesLines);
+    if (layoutGA.title) {
+      extracted.title = layoutGA.title;
+    } else if (lockTitleCandidates.length > 0) {
+      extracted.title = lockTitleCandidates[0];
+    }
+    if (layoutGA.author) extracted.author = layoutGA.author;
     showOcrReview(extracted);
 
     $ocrProgressText.textContent = '✅ 识别完成，请核对结果';
     setTimeout(() => { $ocrProgress.style.display = 'none'; resetOcrButton(); }, 2000);
   } catch (err) {
     console.error('OCR error:', err);
-    $ocrProgressText.textContent = '❌ 识别失败，请手动填写';
-    setTimeout(() => { $ocrProgress.style.display = 'none'; resetOcrButton(); }, 2000);
+    $ocrProgressText.textContent = `❌ 识别失败：${err.message || '请手动填写'}`;
+    setTimeout(() => { $ocrProgress.style.display = 'none'; resetOcrButton(); }, 3000);
   } finally {
     if (worker) await worker.terminate().catch(() => {});
     $inputScreenshot.value = '';
   }
 });
 
-async function preprocessOcrImage(file) {
+// 识别前统一预处理：限制尺寸、保留彩色（RapidOCR 自带版面处理，无需手动灰度化）。
+async function prepareUploadImage(file) {
   const bitmap = typeof createImageBitmap === 'function'
     ? await createImageBitmap(file)
     : await loadImageForOcr(file);
@@ -1509,29 +1557,79 @@ async function preprocessOcrImage(file) {
   const scale = Math.min(2, 2200 / bitmap.width, Math.sqrt(maxPixels / (bitmap.width * bitmap.height)));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
-  const colorCanvas = document.createElement('canvas');
-  colorCanvas.width = width;
-  colorCanvas.height = height;
-  const colorCtx = colorCanvas.getContext('2d', { alpha: false });
-  colorCtx.fillStyle = '#fff';
-  colorCtx.fillRect(0, 0, width, height);
-  colorCtx.drawImage(bitmap, 0, 0, width, height);
-
-  const ocrCanvas = document.createElement('canvas');
-  ocrCanvas.width = width;
-  ocrCanvas.height = height;
-  const ocrCtx = ocrCanvas.getContext('2d', { alpha: false });
-  ocrCtx.fillStyle = '#fff';
-  ocrCtx.fillRect(0, 0, width, height);
-  // 中文笔画较细，过高对比度容易让横撇点等笔画断裂。
-  ocrCtx.filter = 'grayscale(1) contrast(1.2) brightness(1.03)';
-  ocrCtx.drawImage(colorCanvas, 0, 0);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(bitmap, 0, 0, width, height);
   if (typeof bitmap.close === 'function') bitmap.close();
   return new Promise((resolve, reject) => {
-    ocrCanvas.toBlob(blob => blob
-      ? resolve({ ocrImage: blob, colorCanvas })
-      : reject(new Error('图片增强失败')), 'image/png');
+    canvas.toBlob(blob => blob
+      ? resolve({ blob, canvas })
+      : reject(new Error('图片处理失败')), 'image/png');
   });
+}
+
+function blobToDataURL(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('图片读取失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 120000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+// 按阅读顺序排序 OCR 行：先按 y 聚成"视觉行"，行内按 x 从左到右。
+// 防止同行的 label/value 因 y0 差几像素而颠倒（如 "45,200" 跑到 "Words:" 前面）。
+function sortLinesReadingOrder(lines) {
+  const sorted = lines.slice().sort((a, b) => (a.bbox.y0 - b.bbox.y0) || (a.bbox.x0 - b.bbox.x0));
+  const out = [];
+  let group = [];
+  const flush = () => {
+    out.push(...group.slice().sort((a, b) => a.bbox.x0 - b.bbox.x0));
+    group = [];
+  };
+  for (const line of sorted) {
+    if (group.length === 0) { group.push(line); continue; }
+    const ref = group[0];
+    const tol = Math.max(8, Math.min(ref.bbox.y1 - ref.bbox.y0, line.bbox.y1 - line.bbox.y0) * 0.5);
+    if (line.bbox.y0 - ref.bbox.y0 <= tol) group.push(line);
+    else { flush(); group.push(line); }
+  }
+  if (group.length) flush();
+  return out;
+}
+
+// OCR 后端候选：本地开发优先，其次云端部署；全部失败由调用方降级 Tesseract。
+// 本地端口为 5002（macOS 的 5000 被 AirPlay 占用，5001 也可能被遗留服务占用）。
+const OCR_BACKEND_URLS = ['http://localhost:5002', BACKEND_URL];
+
+async function ocrViaBackends(dataUrls) {
+  let lastError = null;
+  for (const base of OCR_BACKEND_URLS) {
+    try {
+      const resp = await fetchWithTimeout(`${base}/api/ocr`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ images: dataUrls }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json();
+      if (!json.ok) throw new Error(json.error || '后端识别异常');
+      return json.pages;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error('OCR 后端均不可用');
 }
 
 function extractTitleBesideBlueLock(ocrData, colorCanvas) {
@@ -1583,6 +1681,8 @@ function extractTitleBesideBlueLock(ocrData, colorCanvas) {
     const line = lines[i];
     const text = cleanLockTitleLine(line.text);
     const height = Math.max(1, line.bbox.y1 - line.bbox.y0);
+    // 字号骤降说明已离开标题区（进入作者行等），停止收集。
+    if (height < best.lineHeight * 0.75) break;
     const verticalGap = line.bbox.y0 - previousBox.y1;
     const aligned = Math.abs(line.bbox.x0 - firstBox.x0) <= Math.max(best.lineHeight, height) * 1.6;
     if (verticalGap > Math.max(best.lineHeight, height) * 1.15 || !aligned) break;
@@ -1602,6 +1702,126 @@ function cleanLockTitleLine(value) {
     .replace(/^[^\p{L}\p{N}\[【《（(]+/u, '')
     .replace(/[|{}~`^<>«»“”‘’]/g, '')
     .trim();
+}
+
+// 从 Tesseract 结构化数据中提取行级 text+bbox（与 RapidOCR 行数据同构）。
+function collectLinesFromTesseractData(data) {
+  const lines = [];
+  for (const block of data.blocks || []) {
+    for (const paragraph of block.paragraphs || []) {
+      for (const line of paragraph.lines || []) {
+        if (line?.text?.trim() && line.bbox) {
+          lines.push({ text: line.text.trim(), bbox: line.bbox });
+        }
+      }
+    }
+  }
+  return lines;
+}
+
+// 标题换行拼接：中文行尾/行首直接拼不插空格（"拉塞"+"尔"→"拉塞尔"），英文之间补空格。
+function joinTitleLines(parts) {
+  const cjk = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/;
+  return parts.reduce((acc, cur) => {
+    if (!acc) return cur;
+    const glue = cjk.test(acc.slice(-1)) || cjk.test(cur.slice(0, 1)) ? '' : ' ';
+    return acc + glue + cur;
+  }, '');
+}
+
+// 布局级标题/作者检测：AO3 页面中作品标题是全页字号最大的文本行，
+// 作者名紧随标题下方。对「meta 在上、标题在下」的手机截图同样成立。
+// 标题可能换行成多行大字（如"如何玩弄乔治·拉塞"+"尔"），按字号+居中间隔合并。
+function extractTitleAuthorFromLayout(pagesLines) {
+  const labelLike = /^(?:Rating|Archive Warnings?|Warnings?|Category|Fandoms?|Relationships?|Characters?|Additional Tags?|Freeform Tags?|Language|Series|Stats|Summary|Notes?|Chapter\b|Words|Chapters|Published|Updated|Completed|Comments|Kudos|Bookmarks|Hits|Back|Next|Previous)\b/i;
+  const valueLike = /^(?:General Audiences|Teen And Up Audiences|Mature|Explicit|Not Rated|No Archive Warnings Apply|Creator Chose Not To Use Archive Warnings|F\/F|M\/M|F\/M|Gen|Multi|Other)$/i;
+  const noiseLike = (t) =>
+    !t ||
+    /^[\d,./:\s\-→←●·•|]+$/.test(t) ||
+    /^\d{1,2}:\d{2}/.test(t) ||
+    /archiveofourown\.org/i.test(t) ||
+    labelLike.test(t) ||
+    valueLike.test(t);
+
+  let bestTitle = '';
+  let bestAuthor = '';
+  let bestHeight = 0;
+  let bestTitleLineCount = 0;
+  for (const lines of pagesLines) {
+    if (!lines || lines.length === 0) continue;
+    const pageHeight = Math.max(...lines.map(l => l.bbox.y1));
+    const valid = lines.filter(l =>
+      l.bbox.y0 > pageHeight * 0.05 &&
+      !noiseLike(l.text) &&
+      l.text.length >= 1 && l.text.length <= 60
+    );
+    if (valid.length < 2) continue;
+    const heights = valid.map(l => l.bbox.y1 - l.bbox.y0).sort((a, b) => a - b);
+    const median = heights[Math.floor(heights.length / 2)];
+    for (const line of valid) {
+      const h = line.bbox.y1 - line.bbox.y0;
+      if (h <= median * 1.4) continue;                  // 至少明显大于正文字号
+      if (bestTitle && h <= bestHeight * 0.9) continue; // 字号明显小于已有候选则跳过
+
+      // 标题首行：合并同一视觉行内的碎片框（如蓝锁干扰把首行切成两段）。
+      const firstRow = valid
+        .filter(l => l === line ||
+          (Math.abs(l.bbox.y0 - line.bbox.y0) <= h * 0.35 &&
+           (l.bbox.y1 - l.bbox.y0) >= h * 0.6 &&
+           l.bbox.x0 > line.bbox.x0))
+        .sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      const titleLines = firstRow.slice();
+      let cursor = titleLines[titleLines.length - 1];
+
+      // 向下合并同级字号（>= 0.75h）且水平居中的换行标题行，最多 4 行。
+      for (let guard = 0; guard < 3; guard++) {
+        const cursorCenter = (cursor.bbox.x0 + cursor.bbox.x1) / 2;
+        const next = valid
+          .filter(l =>
+            !titleLines.includes(l) &&
+            l.bbox.y0 > cursor.bbox.y0 + h * 0.3 &&
+            l.bbox.y0 - cursor.bbox.y1 < h * 1.5 &&
+            (l.bbox.y1 - l.bbox.y0) >= h * 0.75 &&
+            Math.abs((l.bbox.x0 + l.bbox.x1) / 2 - cursorCenter) < h * 4
+          )
+          .sort((a, b) => a.bbox.y0 - b.bbox.y0)[0];
+        if (!next) break;
+        titleLines.push(next);
+        cursor = next;
+      }
+
+      // 作者 = 标题块（最后一行大字）正下方最近的有效行。
+      const titleBottom = Math.max(...titleLines.map(l => l.bbox.y1));
+      const titleCenter = (line.bbox.x0 + line.bbox.x1) / 2;
+      const below = valid
+        .filter(l =>
+          !titleLines.includes(l) &&
+          l.text.length >= 2 &&
+          l.bbox.y0 >= titleBottom - 4 &&
+          l.bbox.y0 - titleBottom < h * 3 &&   // 标题与作者间可能隔未被检出的图形行（如星级）
+          Math.abs((l.bbox.x0 + l.bbox.x1) / 2 - titleCenter) < h * 4
+        )
+        .sort((a, b) => a.bbox.y0 - b.bbox.y0)[0];
+      if (!below) continue;
+
+      const candidateTitle = joinTitleLines(titleLines.map(l => l.text));
+      if (bestTitle) {
+        const sizeRatio = h / bestHeight;
+        // 字号明显更大；或字号相当（±10%）时文本更长；长度打平时选碎片更少（合并行数少）的。
+        const better = sizeRatio > 1.1 ||
+          (sizeRatio >= 0.9 && (
+            candidateTitle.length > bestTitle.length ||
+            (candidateTitle.length === bestTitle.length && titleLines.length < bestTitleLineCount)
+          ));
+        if (!better) continue;
+      }
+      bestTitle = candidateTitle;
+      bestAuthor = below.text;
+      bestHeight = h;
+      bestTitleLineCount = titleLines.length;
+    }
+  }
+  return { title: bestTitle, author: bestAuthor };
 }
 
 function loadImageForOcr(file) {
@@ -1699,6 +1919,7 @@ function extractFieldsFromOCR(text) {
   }
 
   // AO3 详情页经常把一个字段拆成多行。按标签区块合并，适配连续截图。
+  // 若某处区块为空（如截图恰好截断在 "Summary:" 之后），继续寻找下一个同名区块。
   function captureSection(labelPattern, stopPattern = fieldLabel) {
     for (let i = 0; i < lines.length; i++) {
       const match = lines[i].match(labelPattern);
@@ -1710,15 +1931,32 @@ function extractFieldsFromOCR(text) {
         if (screenshotNoise.test(lines[j])) continue;
         values.push(lines[j]);
       }
-      return values.join(' ').replace(/\s+/g, ' ').trim();
+      const merged = values.join(' ').replace(/\s+/g, ' ').trim();
+      if (merged) return merged;
     }
     return '';
+  }
+
+  // 行级版本：保留区块内每一行（AO3 的 Additional Tags 每个标签独立成条）。
+  function captureSectionLines(labelPattern, stopPattern = fieldLabel) {
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(labelPattern);
+      if (!match) continue;
+      const values = [];
+      if (match[1]?.trim()) values.push(match[1].trim());
+      for (let j = i + 1; j < lines.length; j++) {
+        if (imageBreak.test(lines[j]) || stopPattern.test(lines[j])) break;
+        if (screenshotNoise.test(lines[j])) continue;
+        values.push(lines[j]);
+      }
+      if (values.length > 0) return values;
+    }
+    return [];
   }
 
   const sectionFandom = captureSection(/^(?:Fandoms?|原作)\s*[:：]?\s*(.*)$/i);
   const sectionCp = captureSection(/^(?:Relationships?|关系|CP)\s*[:：]?\s*(.*)$/i);
   const sectionCharacters = captureSection(/^(?:Characters?|角色)\s*[:：]?\s*(.*)$/i);
-  const sectionTags = captureSection(/^(?:Additional Tags?|Freeform Tags?|附加标签)\s*[:：]?\s*(.*)$/i);
   const sectionLanguage = captureSection(/^(?:Language|语言)\s*[:：]?\s*(.*)$/i);
   const sectionSummary = captureSection(/^(?:Summary|简介)\s*[:：]?\s*(.*)$/i,
     /^(?:Notes?|Chapter|Language|Stats|Published|Updated|Words|Chapters|Comments|Kudos|Bookmarks|Hits)\s*[:：]?|^(?:已完结|完结|End Notes?|IMAGE_BREAK_BOUNDARY)$/i);
@@ -1769,12 +2007,38 @@ function extractFieldsFromOCR(text) {
   const nameCandidates = [];    // 看起来像人名的行
   const tagCandidates = [];
   // 标签只接受带明确 AO3 标题的区块；识别不到标题时宁可留空，不再猜测。
+  // 标签按视觉行独立拆分（每个 AO3 标签一个条目），行内再按逗号切。
+  const sectionTagLines = captureSectionLines(/^(?:Additional Tags?|Freeform Tags?|附加标签)\s*[:：]?\s*(.*)$/i);
+  const sectionTags = sectionTagLines.join(' ').replace(/\s+/g, ' ').trim();
   if (sectionCharacters) tagCandidates.push(...sectionCharacters.split(/[,，;；]/).map(value => value.trim()).filter(Boolean));
-  if (sectionTags) tagCandidates.push(...sectionTags.split(/[,，;；]/).map(value => value.trim()).filter(Boolean));
+  if (sectionTagLines.length) {
+    tagCandidates.push(...sectionTagLines
+      .flatMap(value => value.split(/[,，;；]/))
+      .map(value => value.trim())
+      .filter(Boolean));
+  }
 
-  // 标题页布局：Summary 前一行通常是作者，再往前的连续大字行组成标题。
+  // 标题页布局（作品详情页）：作者行位于标题之下、首个字段区块（Fandoms）之上。
+  const fandomLineIdx = lines.findIndex(line => /^(?:Fandoms?|原作)\s*[:：]?/i.test(line));
+  if (fandomLineIdx >= 1) {
+    const possibleAuthor = lines[fandomLineIdx - 1];
+    if (
+      !fieldLabel.test(possibleAuthor) &&
+      !knownRatings.test(possibleAuthor) &&
+      !knownWarnings.test(possibleAuthor) &&
+      !knownCategories.test(possibleAuthor) &&
+      !imageBreak.test(possibleAuthor) &&
+      !screenshotNoise.test(possibleAuthor) &&
+      !/^[\d,./:\s-]+$/.test(possibleAuthor) &&
+      possibleAuthor.length >= 2 && possibleAuthor.length <= 60
+    ) {
+      result.author = possibleAuthor;
+    }
+  }
+
+  // 备用布局：Summary 前一行通常是作者，再往前的连续大字行组成标题。
   const summaryIndex = lines.findIndex(line => /^Summary\s*[:：]?/i.test(line));
-  if (summaryIndex >= 2) {
+  if (!result.author && summaryIndex >= 2) {
     const possibleAuthor = lines[summaryIndex - 1];
     if (/^[\p{L}\p{N}_-]{2,50}$/u.test(possibleAuthor)) {
       result.author = possibleAuthor;
@@ -1883,6 +2147,8 @@ function extractFieldsFromOCR(text) {
     const topCandidates = lines.slice(0, Math.min(6, lines.length)).filter(l =>
       l.length > 2 && l.length < 200 &&
       !knownRatings.test(l) && !knownWarnings.test(l) && !knownCategories.test(l) &&
+      !screenshotNoise.test(l) && !ao3NavNoise.test(l) &&
+      !/^\d{1,2}:\d{2}/.test(l) && !/^\d{4}-\d{2}-\d{2}$/.test(l) &&
       !knownLines.has(lines.indexOf(l)) && !cpCandidates.includes(l) && l !== result.author
     );
     if (topCandidates.length > 0) {
@@ -1918,7 +2184,8 @@ function extractFieldsFromOCR(text) {
     .filter(t => !/^(?:Comments|Kudos|Bookmarks|Hits|Words|Chapters|Published|Completed)\s*[:：]?/i.test(t))
     .filter(t => !result.title.includes(t))
     .filter(t => !result.summary.includes(t.replace(/\s+/g, '')) && !result.summary.includes(t))
-    .filter(t => t !== sectionCharacters && t !== sectionTags)
+    // 角色区块整串不算标签；标签区块整串（无分隔符的单标签）需保留。
+    .filter(t => t !== sectionCharacters)
     .filter(t => t !== sectionFandom && t !== sectionCp)
     .filter(t => t !== sectionLanguage)
     .filter(t => t !== result.cp)
@@ -1949,11 +2216,27 @@ function extractFieldsFromOCR(text) {
     else if (/One.?Shot|一发完/i.test(text)) result.completionStatus = '一发完';
   }
 
+  // 合并因页面折行被切断的标签片段：前片以悬空词（and/of/vs/they...）结尾且无标点收尾，
+  // 如 "Didn't Know They" + "Were Dating" → "Didn't Know They Were Dating"。
+  function mergeWrappedTags(tags) {
+    const dangling = /\b(?:a|an|the|of|and|or|vs\.?|to|in|on|with|for|they|he|she|it|his|her|their|was|were|is|are|as|by|at|from|that)$/i;
+    const merged = [];
+    for (let i = 0; i < tags.length; i++) {
+      let cur = tags[i];
+      while (i + 1 < tags.length && dangling.test(cur) && !/[,，;；]$/.test(cur)) {
+        cur = cur + ' ' + tags[i + 1];
+        i++;
+      }
+      merged.push(cur);
+    }
+    return merged;
+  }
+
   result.title = normalizeChineseSpacing(result.title);
   result.author = normalizeChineseSpacing(result.author);
   result.fandom = normalizeChineseSpacing(result.fandom);
   result.cp = normalizeChineseSpacing(result.cp);
-  result.ao3Tags = result.ao3Tags.map(normalizeChineseSpacing).filter(Boolean);
+  result.ao3Tags = mergeWrappedTags(result.ao3Tags.map(normalizeChineseSpacing).filter(Boolean));
 
   return result;
 }
