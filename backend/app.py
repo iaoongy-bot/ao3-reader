@@ -35,7 +35,7 @@ GLM_EXTRACT_PROMPT = """你是 AO3（Archive of Our Own）作品详情页截图�
 - words：字数（保留千分位逗号，如 "124,082"）；chapters：章节数（如 "24/24"）
 - completion_status：Completed 或 In Progress（截图无则空字符串）
 - summary：Summary 区块完整原文（保留原文语言，不要翻译）
-规则：严格按截图原文转写，不猜测、不翻译、不添加截图没有的内容；截图重叠时以更完整清晰者为准；截图中不存在的字段输出空字符串或空数组。"""
+规则：严格按截图原文转写，不猜测、不翻译、不添加截图没有的内容；title 必须与截图中显示的标题完全一致（包括【】、编号等符号，不要省略）；截图重叠时以更完整清晰者为准；截图中不存在的字段输出空字符串或空数组。"""
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
