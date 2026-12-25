@@ -1461,14 +1461,15 @@ $btnStartOcr.addEventListener('click', async () => {
     const lockTitleCandidates = [];
     const pagesLines = [];                 // 每张图的行级 text+bbox（布局检测用）
     let backendPages = null;
+    let backendCompact = false;            // 云端压缩图模式：bbox 坐标系与画布不一致
 
     // 方案一：本地/云端后端 RapidOCR（中文准确率高、速度快）
     if (engineMode !== 'browser') {
       try {
         $ocrProgressText.textContent = `正在通过本地 AI 识别 ${files.length} 张截图...`;
-        const dataUrls = [];
-        for (const item of prepared) dataUrls.push(await blobToDataURL(item.blob));
-        backendPages = await ocrViaBackends(dataUrls);
+        const result = await ocrViaBackends(prepared);
+        backendPages = result.pages;
+        backendCompact = result.compact;
         const failedPages = backendPages.filter(page => !page.ok).length;
         if (failedPages >= backendPages.length) {
           throw new Error(backendPages[0]?.error || '后端识别失败');
@@ -1487,11 +1488,13 @@ $btnStartOcr.addEventListener('click', async () => {
         const lines = sortLinesReadingOrder(page.ok ? page.lines : []);
         recognizedTexts.push(lines.map(line => line.text).join('\n'));
         pagesLines.push(lines.map(line => ({ text: line.text, bbox: line.bbox })));
-        const lockTitle = extractTitleBesideBlueLock(
-          { blocks: [{ paragraphs: [{ lines: lines.map(line => ({ text: line.text, bbox: line.bbox })) }] }] },
-          prepared[index].canvas,
-        );
-        if (lockTitle) lockTitleCandidates.push(lockTitle);
+        if (!backendCompact) {
+          const lockTitle = extractTitleBesideBlueLock(
+            { blocks: [{ paragraphs: [{ lines: lines.map(line => ({ text: line.text, bbox: line.bbox })) }] }] },
+            prepared[index].canvas,
+          );
+          if (lockTitle) lockTitleCandidates.push(lockTitle);
+        }
       });
     } else {
       // 方案二：Tesseract.js 浏览器兜底
@@ -1581,6 +1584,27 @@ function blobToDataURL(blob) {
   });
 }
 
+// 云端上传用的压缩图（长边 ≤1600 的 JPEG）：手机网络上传体积从数 MB 降到几百 KB。
+function compactCanvasToDataURL(srcCanvas, maxSide = 1600, quality = 0.85) {
+  const scale = Math.min(1, maxSide / Math.max(srcCanvas.width, srcCanvas.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(srcCanvas.width * scale));
+  canvas.height = Math.max(1, Math.round(srcCanvas.height * scale));
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(srcCanvas, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (!blob) { reject(new Error('图片压缩失败')); return; }
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('图片读取失败'));
+      reader.readAsDataURL(blob);
+    }, 'image/jpeg', quality);
+  });
+}
+
 function fetchWithTimeout(url, options = {}, timeoutMs = 120000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1612,10 +1636,19 @@ function sortLinesReadingOrder(lines) {
 // 本地端口为 5002（macOS 的 5000 被 AirPlay 占用，5001 也可能被遗留服务占用）。
 const OCR_BACKEND_URLS = ['http://localhost:5002', BACKEND_URL];
 
-async function ocrViaBackends(dataUrls) {
+async function ocrViaBackends(prepared) {
   let lastError = null;
   for (const base of OCR_BACKEND_URLS) {
     try {
+      const isLocal = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::|\/|$)/.test(base);
+      const dataUrls = [];
+      for (const item of prepared) {
+        // 本地后端传全尺寸原图（坐标与画布对齐，可做蓝锁像素定位）；
+        // 云端传压缩图节省手机上传流量（坐标尺度不同，调用方会跳过蓝锁定位）。
+        dataUrls.push(isLocal
+          ? await blobToDataURL(item.blob)
+          : await compactCanvasToDataURL(item.canvas));
+      }
       const resp = await fetchWithTimeout(`${base}/api/ocr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1624,7 +1657,7 @@ async function ocrViaBackends(dataUrls) {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = await resp.json();
       if (!json.ok) throw new Error(json.error || '后端识别异常');
-      return json.pages;
+      return { pages: json.pages, compact: !isLocal };
     } catch (err) {
       lastError = err;
     }
@@ -1807,9 +1840,12 @@ function extractTitleAuthorFromLayout(pagesLines) {
       const candidateTitle = joinTitleLines(titleLines.map(l => l.text));
       if (bestTitle) {
         const sizeRatio = h / bestHeight;
-        // 字号明显更大；或字号相当（±10%）时文本更长；长度打平时选碎片更少（合并行数少）的。
-        const better = sizeRatio > 1.1 ||
-          (sizeRatio >= 0.9 && (
+        // 字号明显更大（>1.1x）才允许替换，且候选不能是极短碎片（bbox 抖动会虚高行高）；
+        // 字号相当（±15%）时：文本更长者胜，长度打平选合并行数（碎片）更少者。
+        const isMuchLarger = sizeRatio > 1.1 && candidateTitle.length >= 4 && candidateTitle.length >= bestTitle.length * 0.5;
+        const comparable = sizeRatio >= 0.85 && sizeRatio <= 1.1;
+        const better = isMuchLarger ||
+          (comparable && (
             candidateTitle.length > bestTitle.length ||
             (candidateTitle.length === bestTitle.length && titleLines.length < bestTitleLineCount)
           ));
@@ -2006,11 +2042,10 @@ function extractFieldsFromOCR(text) {
   const cpCandidates = [];
   const nameCandidates = [];    // 看起来像人名的行
   const tagCandidates = [];
-  // 标签只接受带明确 AO3 标题的区块；识别不到标题时宁可留空，不再猜测。
-  // 标签按视觉行独立拆分（每个 AO3 标签一个条目），行内再按逗号切。
+  // 标签只接受带明确 AO3 标题的区块（Additional Tags），识别不到宁可留空；
+  // Characters 是"角色"不是标签，不进入 ao3Tags。
   const sectionTagLines = captureSectionLines(/^(?:Additional Tags?|Freeform Tags?|附加标签)\s*[:：]?\s*(.*)$/i);
   const sectionTags = sectionTagLines.join(' ').replace(/\s+/g, ' ').trim();
-  if (sectionCharacters) tagCandidates.push(...sectionCharacters.split(/[,，;；]/).map(value => value.trim()).filter(Boolean));
   if (sectionTagLines.length) {
     tagCandidates.push(...sectionTagLines
       .flatMap(value => value.split(/[,，;；]/))

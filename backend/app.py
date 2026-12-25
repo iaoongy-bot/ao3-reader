@@ -1,5 +1,6 @@
 """AO3 读后感 - AO3 作品信息获取 API。"""
 
+import os
 import re
 import logging
 import requests
@@ -13,6 +14,10 @@ CORS(app)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# 检测阶段的长边上限：云端（Render 免费档 512MB 内存）用 960，全尺寸检测会 OOM；
+# 本地电脑内存充足不限（4096 基本等同原图）。识别阶段仍用原图裁剪行图，保质量。
+OCR_DET_LIMIT = int(os.environ.get('OCR_DET_LIMIT', '960' if os.environ.get('RENDER') else '4096'))
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
@@ -203,13 +208,21 @@ _ocr_engine = None
 def get_ocr_engine():
     """懒加载 RapidOCR 单例（首次调用需加载模型，之后复用）。
 
-    text_score 默认 0.5 会丢弃低置信度的单字短行（如换行标题单独一行的"尔"），
-    这里降到 0.3 以捞回这类内容；多出的碎片行会被前端噪声规则过滤。
+    - text_score=0.3：默认 0.5 会丢弃低置信度单字行（如换行标题单独一行的"尔"）。
+    - det_limit_side_len/type：检测阶段限制长边，显著降低推理内存峰值（512MB 环境必需）。
+      注意 rapidocr 1.2.3 传 det_* 参数时必须带 det_model_path 键（null 用默认模型）。
+    - use_angle_cls=False：截图方向恒正，省一次方向分类推理。
     """
     global _ocr_engine
     if _ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        _ocr_engine = RapidOCR(text_score=0.3)
+        _ocr_engine = RapidOCR(
+            text_score=0.3,
+            det_limit_side_len=OCR_DET_LIMIT,
+            det_limit_type='max',
+            use_angle_cls=False,
+            det_model_path=None,
+        )
     return _ocr_engine
 
 
