@@ -1283,14 +1283,29 @@ $btnConfirmDelete.addEventListener('click', () => {
 const BACKEND_URL = 'https://ao3-reader.onrender.com';
 
 async function fetchAO3FromBackend(url) {
-  const resp = await fetch(`${BACKEND_URL}/api/fetch?url=${encodeURIComponent(url)}`, {
-    signal: AbortSignal.timeout(30000),
-  });
-  const json = await resp.json();
-  if (!json.ok) {
-    throw new Error(json.error || '后端获取失败');
+  // 云端 Render 免费档可能冷启动（30~60s），AO3 反爬也会偶尔失败，自动重试一次。
+  const maxAttempts = 2;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const resp = await fetch(`${BACKEND_URL}/api/fetch?url=${encodeURIComponent(url)}`, {
+        signal: AbortSignal.timeout(90000),
+      });
+      const json = await resp.json();
+      if (json.ok) return json.data;
+      // 链接不合法 / 作品不存在这类明确错误不重试
+      if (resp.status === 400 || resp.status === 404) {
+        throw new Error(json.error || '后端获取失败');
+      }
+      throw new Error(json.error || `HTTP ${resp.status}`);
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
   }
-  return json.data;
+  throw lastError;
 }
 
 function extractWorkIdFromAo3Url(value) {

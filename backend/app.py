@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import time
 import logging
 import requests
 from urllib.parse import urlparse, urlunparse
@@ -134,19 +135,43 @@ def _dd_text(soup, selector):
 
 
 def fetch_direct(url):
-    """策略 1: 直接请求 AO3"""
-    resp = requests.get(url, headers=HEADERS, timeout=25, allow_redirects=False)
-    if resp.status_code == 200:
-        return resp.text
-    raise Exception(f'HTTP {resp.status_code}')
+    """策略 1: 直接请求 AO3（429 限流时退避重试一次）"""
+    for attempt in (1, 2):
+        resp = requests.get(url, headers=HEADERS, timeout=15, allow_redirects=False)
+        if resp.status_code == 200:
+            return resp.text
+        if resp.status_code == 429 and attempt == 1:
+            time.sleep(2)   # 触发限流：退避 2 秒重试一次
+            continue
+        raise Exception(f'HTTP {resp.status_code}')
+    raise Exception('HTTP 429')
+
+
+def fetch_browser_fingerprint(url):
+    """策略 2: curl_cffi 模拟真实 Chrome TLS 指纹，过 Cloudflare 成功率远高于 requests。
+
+    AO3 的 Cloudflare 会挑战数据中心 IP（如 Render），普通 requests 常拿 403；
+    curl_cffi 复刻浏览器握手特征，是目前通过率最高的方案。
+    """
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        raise Exception('curl_cffi 未安装')
+    try:
+        resp = cffi_requests.get(url, impersonate='chrome', timeout=18, allow_redirects=False)
+        if resp.status_code == 200:
+            return resp.text
+        raise Exception(f'HTTP {resp.status_code}')
+    except Exception as e:
+        raise Exception(f'curl_cffi: {str(e)[:80]}')
 
 
 def fetch_cloudscraper(url):
-    """策略 2: 使用 cloudscraper 绕过 Cloudflare"""
+    """策略 3: 使用 cloudscraper 绕过 Cloudflare"""
     try:
         import cloudscraper
         scraper = cloudscraper.create_scraper()
-        resp = scraper.get(url, timeout=30, allow_redirects=False)
+        resp = scraper.get(url, timeout=15, allow_redirects=False)
         if resp.status_code == 200:
             return resp.text
         raise Exception(f'Cloudscraper HTTP {resp.status_code}')
@@ -157,10 +182,10 @@ def fetch_cloudscraper(url):
 
 
 def fetch_via_proxy(url):
-    """策略 3: 通过 CORS 代理获取"""
+    """策略 4: 通过公共 CORS 代理获取（最后兜底，稳定性一般）"""
     for proxy in CORS_PROXIES:
         try:
-            resp = requests.get(proxy + url, timeout=25)
+            resp = requests.get(proxy + url, timeout=12)
             if resp.status_code == 200 and resp.text:
                 return resp.text
         except Exception:
@@ -189,6 +214,7 @@ def fetch_work():
 
     for name, fetcher in [
         ('direct', fetch_direct),
+        ('browser-fingerprint', fetch_browser_fingerprint),
         ('cloudscraper', fetch_cloudscraper),
         ('proxy', fetch_via_proxy),
     ]:
