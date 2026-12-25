@@ -1537,6 +1537,26 @@ $btnStartOcr.addEventListener('click', async () => {
       extracted.title = lockTitleCandidates[0];
     }
     if (layoutGA.author) extracted.author = layoutGA.author;
+
+    // GLM 结构化字段（云端视觉大模型直接理解页面结构）最优先；空字段保留文本提取兜底值。
+    const glmPage = backendPages && backendPages.find(page => page.ok && page.fields);
+    if (glmPage) {
+      const f = glmPage.fields;
+      const pick = (glmVal, fallback) => (glmVal ? glmVal : (fallback || ''));
+      extracted.title = pick(f.title, extracted.title);
+      extracted.author = pick(f.author, extracted.author);
+      extracted.fandom = pick(f.fandom, extracted.fandom);
+      extracted.cp = pick(f.relationship, extracted.cp);
+      extracted.wordCount = pick(f.words, extracted.wordCount);
+      extracted.chapters = pick(f.chapters, extracted.chapters);
+      const statusMap = { completed: '已完结', 'in progress': '连载中', ongoing: '连载中' };
+      const st = String(f.completion_status || '').trim().toLowerCase();
+      extracted.completionStatus = statusMap[st] || pick(f.completion_status, extracted.completionStatus);
+      extracted.summary = pick(f.summary, extracted.summary);
+      if (Array.isArray(f.additional_tags) && f.additional_tags.length) {
+        extracted.ao3Tags = f.additional_tags;
+      }
+    }
     showOcrReview(extracted);
 
     $ocrProgressText.textContent = '✅ 识别完成，请核对结果';

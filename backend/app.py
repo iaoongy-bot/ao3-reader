@@ -1,5 +1,6 @@
 """AO3 读后感 - AO3 作品信息获取 API。"""
 
+import json
 import os
 import re
 import logging
@@ -18,6 +19,23 @@ logger = logging.getLogger(__name__)
 # 检测阶段的长边上限：云端（Render 免费档 512MB 内存）用 960，全尺寸检测会 OOM；
 # 本地电脑内存充足不限（4096 基本等同原图）。识别阶段仍用原图裁剪行图，保质量。
 OCR_DET_LIMIT = int(os.environ.get('OCR_DET_LIMIT', '960' if os.environ.get('RENDER') else '4096'))
+
+# 智谱视觉大模型：云端（Render 免费档跑不动本地 OCR 模型）把截图转发给 GLM，
+# 直接返回结构化作品信息。免费模型 glm-4.6v-flash，key 配在 Render 环境变量。
+ZHIPU_API_KEY = os.environ.get('ZHIPU_API_KEY', '')
+ZHIPU_MODEL = os.environ.get('ZHIPU_MODEL', 'glm-4.6v-flash')
+ZHIPU_API_URL = 'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+
+GLM_EXTRACT_PROMPT = """你是 AO3（Archive of Our Own）作品详情页截图的信息提取助手。这些截图来自同一个作品页（内容可能部分重叠）。
+请从截图中提取作品信息，只输出一个严格的 JSON 对象（不要 markdown 代码块、不要任何解释文字），格式如下：
+{"title":"","author":"","fandom":"","relationship":"","characters":[],"additional_tags":[],"language":"","series":"","words":"","chapters":"","completion_status":"","published":"","summary":""}
+字段说明：
+- title/author/fandom/relationship：标题、作者、原作（Fandom）、CP（Relationship）
+- characters/additional_tags：角色列表、附加标签列表（Additional Tags）
+- words：字数（保留千分位逗号，如 "124,082"）；chapters：章节数（如 "24/24"）
+- completion_status：Completed 或 In Progress（截图无则空字符串）
+- summary：Summary 区块完整原文（保留原文语言，不要翻译）
+规则：严格按截图原文转写，不猜测、不翻译、不添加截图没有的内容；截图重叠时以更完整清晰者为准；截图中不存在的字段输出空字符串或空数组。"""
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
@@ -226,15 +244,57 @@ def get_ocr_engine():
     return _ocr_engine
 
 
+def glm_extract_fields(images_data_urls):
+    """调用智谱视觉大模型，从 AO3 截图中直接提取结构化作品信息。"""
+    content = [{'type': 'image_url', 'image_url': {'url': url}} for url in images_data_urls]
+    content.append({'type': 'text', 'text': GLM_EXTRACT_PROMPT})
+    resp = requests.post(
+        ZHIPU_API_URL,
+        headers={'Authorization': f'Bearer {ZHIPU_API_KEY}'},
+        json={
+            'model': ZHIPU_MODEL,
+            'messages': [{'role': 'user', 'content': content}],
+            'temperature': 0.1,
+        },
+        timeout=90,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    text = (data['choices'][0]['message']['content'] or '').strip()
+    # 容错：剥掉模型偶尔输出的 markdown 围栏，截取 JSON 主体
+    if text.startswith('```'):
+        text = text.strip('`').strip()
+        if text.lower().startswith('json'):
+            text = text[4:]
+    start, end = text.find('{'), text.rfind('}')
+    if start < 0 or end <= start:
+        raise ValueError('模型未返回有效 JSON')
+    fields = json.loads(text[start:end + 1])
+    return fields if isinstance(fields, dict) else {}
+
+
 @app.route('/api/ocr', methods=['POST'])
 def ocr_images():
-    """接收 base64 图片列表，返回每张图的行级识别结果（文本 + bbox）。"""
+    """接收 base64 图片列表，返回识别结果。
+
+    配置了 ZHIPU_API_KEY（云端 Render）时优先走智谱视觉大模型，
+    直接返回结构化字段（fields），免去本地模型推理；未配置则走 RapidOCR。
+    """
     data = request.get_json(silent=True) or {}
     images = data.get('images')
     if not images or not isinstance(images, list):
         return jsonify({'ok': False, 'error': '缺少 images 参数'}), 400
     if len(images) > 5:
         return jsonify({'ok': False, 'error': '一次最多识别 5 张截图'}), 400
+
+    # 云端优先：视觉大模型一步提取结构化信息（Render 免费档 CPU/内存跑不动本地模型）
+    if ZHIPU_API_KEY:
+        try:
+            fields = glm_extract_fields(images)
+            logger.info(f'GLM 提取成功: title={fields.get("title", "")!r}')
+            return jsonify({'ok': True, 'source': 'glm', 'pages': [{'ok': True, 'lines': [], 'fields': fields}]})
+        except Exception as e:
+            logger.warning(f'GLM 提取失败: {e}，尝试回退本地 OCR')
 
     import base64
     import cv2
